@@ -327,19 +327,45 @@ static bool is_modifier_scanout_capable(struct amdgpu_priv *priv, uint32_t forma
 	if ((modifier >> 56) != DRM_FORMAT_MOD_VENDOR_AMD)
 		return false;
 
-	unsigned swizzle = AMD_FMT_MOD_GET(TILE, modifier);
+	unsigned tile_version = AMD_FMT_MOD_GET(TILE_VERSION, modifier);
+	unsigned tile = AMD_FMT_MOD_GET(TILE, modifier);
+
+	/*
+	 * GFX12 (RDNA4) uses a different TILE enum than GFX9-11. Applying the
+	 * old S/D micro-swizzle checks ((tile & 3) == ...) here mis-classifies
+	 * modifiers and can produce full-screen tiled garbage with minigbm +
+	 * drm_hwcomposer (worked around with GRALLOC=gbm HWC=drm).
+	 *
+	 * Kernel display advertises the 2D block swizzles below; keep DCC off
+	 * for scanout until a verified GFX12 DCC policy exists.
+	 */
+	if (tile_version >= AMD_FMT_MOD_TILE_VER_GFX12) {
+		if (AMD_FMT_MOD_GET(DCC, modifier))
+			return false;
+
+		switch (tile) {
+		case AMD_FMT_MOD_TILE_GFX12_256B_2D:
+		case AMD_FMT_MOD_TILE_GFX12_4K_2D:
+		case AMD_FMT_MOD_TILE_GFX12_64K_2D:
+		case AMD_FMT_MOD_TILE_GFX12_256K_2D:
+			return true;
+		default:
+			return false;
+		}
+	}
+
 	if (priv->dev_info.family >= AMDGPU_FAMILY_RV) { /* DCN based GPUs */
 		/* D swizzle only supported for 64 bpp */
-		if ((swizzle & 3) == 2 && bytes_per_pixel != 8)
+		if ((tile & 3) == 2 && bytes_per_pixel != 8)
 			return false;
 
 		/* S swizzle not supported for 64 bpp */
-		if ((swizzle & 3) == 1 && bytes_per_pixel == 8)
+		if ((tile & 3) == 1 && bytes_per_pixel == 8)
 			return false;
 	} else { /* DCE based GPUs with GFX9 based modifier swizzling. */
 		assert(priv->dev_info.family == AMDGPU_FAMILY_AI);
 		/* Only D swizzles are allowed for display */
-		if ((swizzle & 3) != 2)
+		if ((tile & 3) != 2)
 			return false;
 	}
 
@@ -494,19 +520,26 @@ static int amdgpu_init(struct driver *drv)
 			free(modifiers);
 		} else {
 			bool scanout = false;
-			switch (format) {
-			case DRM_FORMAT_ARGB8888:
-			case DRM_FORMAT_XRGB8888:
-			case DRM_FORMAT_ABGR8888:
-			case DRM_FORMAT_XBGR8888:
-			case DRM_FORMAT_ABGR2101010:
-			case DRM_FORMAT_ARGB2101010:
-			case DRM_FORMAT_XBGR2101010:
-			case DRM_FORMAT_XRGB2101010:
-				scanout = true;
-				break;
-			default:
-				break;
+			/*
+			 * Without explicit modifiers, DRI picks an opaque tiling
+			 * mode. That is unsafe for scanout on GFX12+ (RDNA4);
+			 * fall back to linear combinations registered above.
+			 */
+			if (priv->dev_info.family < AMDGPU_FAMILY_GC_12_0_0) {
+				switch (format) {
+				case DRM_FORMAT_ARGB8888:
+				case DRM_FORMAT_XRGB8888:
+				case DRM_FORMAT_ABGR8888:
+				case DRM_FORMAT_XBGR8888:
+				case DRM_FORMAT_ABGR2101010:
+				case DRM_FORMAT_ARGB2101010:
+				case DRM_FORMAT_XBGR2101010:
+				case DRM_FORMAT_XRGB2101010:
+					scanout = true;
+					break;
+				default:
+					break;
+				}
 			}
 			metadata.tiling = TILE_TYPE_DRI;
 			drv_add_combination(drv, format, &metadata,
