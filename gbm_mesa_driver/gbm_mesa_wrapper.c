@@ -84,13 +84,29 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 
 	uint32_t gbm_format = get_gbm_mesa_format(args->drm_format);
 	int usage = 0;
-	if (args->force_linear)
-		usage |= GBM_BO_USE_LINEAR;
 
 	if (args->use_scanout)
 		usage |= GBM_BO_USE_SCANOUT;
 
-	bo = gbm_bo_create(args->gbm, args->width, args->height, gbm_format, usage);
+	/*
+	 * Hardware video (c2.ffmpeg VA-API DRM-prime) sets force_linear.
+	 * GBM_BO_USE_LINEAR + gbm_bo_create() often yields DRM_FORMAT_MOD_INVALID
+	 * even when the BO is linear; importing that into VA-API scrambles YUV.
+	 * Prefer an explicit LINEAR modifier (Waydroid/AG fix for MTL+ scramble).
+	 */
+	if (args->force_linear) {
+		uint64_t modifiers[] = { DRM_FORMAT_MOD_LINEAR };
+		bo = gbm_bo_create_with_modifiers2(args->gbm, args->width, args->height,
+						   gbm_format, modifiers, 1, usage);
+		if (!bo) {
+			ALOGV("gbm_bo_create_with_modifiers2(LINEAR) failed; "
+			      "falling back to GBM_BO_USE_LINEAR");
+			bo = gbm_bo_create(args->gbm, args->width, args->height, gbm_format,
+					   usage | GBM_BO_USE_LINEAR);
+		}
+	} else {
+		bo = gbm_bo_create(args->gbm, args->width, args->height, gbm_format, usage);
+	}
 
 	if (!bo) {
 		ALOGE("Unable to create BO, size=%dx%d, fmt=%d", args->width, args->height,
@@ -104,6 +120,10 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 
 	args->out_stride = gbm_bo_get_stride(bo);
 	args->out_modifier = gbm_bo_get_modifier(bo);
+	if (args->force_linear && args->out_modifier == DRM_FORMAT_MOD_INVALID) {
+		/* Still report LINEAR so DRM-prime consumers (VA-API) match the BO. */
+		args->out_modifier = DRM_FORMAT_MOD_LINEAR;
+	}
 
 	/* Buffer is now handled through the system via out_fd, we can now destroy gbm_mesa bo */
 	gbm_bo_destroy(bo);
