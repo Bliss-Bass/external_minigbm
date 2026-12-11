@@ -198,8 +198,14 @@ ndk::ScopedAStatus Allocator::isSupported(const BufferDescriptorInfo& descriptor
 }
 
 ndk::ScopedAStatus Allocator::getIMapperLibrarySuffix(std::string* outResult) {
-    *outResult = "minigbm";
-    return ndk::ScopedAStatus::ok();
+#ifdef MINIGBM_IMAPPER_SUFFIX
+#define _MINIGBM_IMAPPER_STR(x) #x
+#define MINIGBM_IMAPPER_STR(x) _MINIGBM_IMAPPER_STR(x)
+	*outResult = MINIGBM_IMAPPER_STR(MINIGBM_IMAPPER_SUFFIX);
+#else
+	*outResult = "minigbm";
+#endif
+	return ndk::ScopedAStatus::ok();
 }
 
 ::ndk::SpAIBinder Allocator::createBinder() {

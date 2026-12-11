@@ -5,3 +5,4 @@ service vendor.graphics.allocator /vendor/bin/hw/android.hardware.graphics.alloc
     capabilities SYS_NICE
     onrestart restart surfaceflinger
     task_profiles ServiceCapacityLow
+    disabled

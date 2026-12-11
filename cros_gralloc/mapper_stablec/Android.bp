@@ -23,13 +23,11 @@ package {
     default_applicable_licenses: ["external_minigbm_license"],
 }
 
-cc_library_shared {
-    name: "mapper.minigbm",
+cc_defaults {
+    name: "minigbm_imapper_defaults",
     defaults: ["minigbm_gralloc4_common_defaults"],
-    vintf_fragments: ["mapper.minigbm.xml"],
     shared_libs: [
         "android.hardware.graphics.allocator-V2-ndk",
-        "libminigbm_gralloc",
     ],
     header_libs: [
         "libbase_headers",
@@ -43,9 +41,33 @@ cc_library_shared {
     cpp_std: "c++20",
 }
 
+cc_library_shared {
+    name: "mapper.minigbm",
+    defaults: ["minigbm_imapper_defaults"],
+    vintf_fragments: ["mapper.minigbm.xml"],
+    shared_libs: ["libminigbm_gralloc"],
+}
+
+// Stable-C IMapper for gbm_mesa — suffix must match AIDL allocator
+// getIMapperLibrarySuffix() (minigbm_gbm_mesa) for Celadon Intel Codec2.
+cc_library_shared {
+    name: "mapper.minigbm_gbm_mesa",
+    defaults: ["minigbm_imapper_defaults"],
+    vintf_fragments: ["mapper.minigbm_gbm_mesa.xml"],
+    shared_libs: ["libminigbm_gralloc_gbm_mesa"],
+    cflags: ["-DDRV_EXTERNAL"],
+}
+
 prebuilt_etc {
     name: "mapper.minigbm.xml",
     src: "mapper.minigbm.xml",
+    sub_dir: "vintf",
+    installable: false,
+}
+
+prebuilt_etc {
+    name: "mapper.minigbm_gbm_mesa.xml",
+    src: "mapper.minigbm_gbm_mesa.xml",
     sub_dir: "vintf",
     installable: false,
 }

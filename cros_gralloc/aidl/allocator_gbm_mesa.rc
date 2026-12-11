@@ -1,0 +1,13 @@
+#
+# AIDL IAllocator for minigbm_gbm_mesa. Codec2 (esp. c2.intel.*) looks up
+# android.hardware.graphics.allocator.IAllocator/default; HIDL @2.0/@4.0 alone
+# is not enough. Started from init.sh when GRALLOC=minigbm_gbm_mesa.
+#
+service vendor.graphics.allocator-gbm_mesa /vendor/bin/hw/android.hardware.graphics.allocator-service.minigbm_gbm_mesa
+    class hal animation
+    user system
+    group graphics drmrpc
+    capabilities SYS_NICE
+    onrestart restart surfaceflinger
+    task_profiles ServiceCapacityLow
+    disabled
