@@ -75,9 +75,9 @@ uint32_t cros_gralloc_convert_format(int format)
 	case HAL_PIXEL_FORMAT_YCbCr_420_888:
 		return DRM_FORMAT_FLEX_YCbCr_420_888;
 	/*
-	 * Map Intel private NV12 HAL formats to DRM NV12. gbm_mesa then allocates
-	 * LINEAR for HW_VIDEO_* usage (see gbm_mesa_bo_create2), which is enough
-	 * for TextureView/SurfaceTexture consumers in browsers.
+	 * Map Intel private NV12 HAL formats to DRM NV12. gbm_mesa allocates
+	 * Y_TILED for HW_VIDEO_* + NV12/P010 (MediaSDK VA import); 0x101 still
+	 * maps to NV12 and follows the same tiled path today.
 	 */
 	case HAL_PIXEL_FORMAT_NV12_Y_TILED_INTEL:
 	case HAL_PIXEL_FORMAT_NV12_LINEAR_INTEL:

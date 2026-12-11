@@ -363,6 +363,7 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 		.use_scanout = unmask64(&use_flags, BO_USE_SCANOUT | BO_USE_CURSOR),
 		.force_linear = sw_mask,
 		.needs_map_stride = sw_mask,
+		.force_y_tiled = false,
 	};
 
 	/* Alignment for RPI4 CSI camera. Since we do not care about other cameras, keep this
@@ -375,10 +376,16 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 		size_align = 4096;
 	}
 
-	/* hwcodecs with c2.ffmpeg's vaapi drm */
+	/* hwcodecs: c2.ffmpeg VA-API wants LINEAR (esp. RGB on ARL); Intel MediaSDK
+	 * C2 allocates HAL NV12/P010 as Y_TILED and imports with that modifier. */
 	if (unmask64(&use_flags, BO_USE_HW_VIDEO_DECODER | BO_USE_HW_VIDEO_ENCODER)) {
 		scanout_strong = false;
-		alloc_args.force_linear = true;
+		if (format == DRM_FORMAT_NV12 || format == DRM_FORMAT_P010) {
+			alloc_args.force_linear = false;
+			alloc_args.force_y_tiled = true;
+		} else {
+			alloc_args.force_linear = true;
+		}
 		alloc_args.use_scanout = true;
 		alloc_args.width = ALIGN(alloc_args.width, 32);
 	}

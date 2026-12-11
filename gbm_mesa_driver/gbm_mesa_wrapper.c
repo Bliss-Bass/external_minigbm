@@ -93,6 +93,9 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 	 * GBM_BO_USE_LINEAR + gbm_bo_create() often yields DRM_FORMAT_MOD_INVALID
 	 * even when the BO is linear; importing that into VA-API scrambles YUV.
 	 * Prefer an explicit LINEAR modifier (Waydroid/AG fix for MTL+ scramble).
+	 *
+	 * Intel MediaSDK C2 sets force_y_tiled for NV12/P010 (HAL 0x100) so the
+	 * BO matches I915_FORMAT_MOD_Y_TILED used at VA DRM_PRIME import.
 	 */
 	if (args->force_linear) {
 		uint64_t modifiers[] = { DRM_FORMAT_MOD_LINEAR };
@@ -103,6 +106,24 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 			      "falling back to GBM_BO_USE_LINEAR");
 			bo = gbm_bo_create(args->gbm, args->width, args->height, gbm_format,
 					   usage | GBM_BO_USE_LINEAR);
+		}
+	} else if (args->force_y_tiled) {
+		/* Prefer classic Y_TILED (MediaSDK legacy); then Tile4 (Xe); else linear. */
+		uint64_t try_mods[] = {
+			I915_FORMAT_MOD_Y_TILED,
+			I915_FORMAT_MOD_4_TILED,
+			DRM_FORMAT_MOD_LINEAR,
+		};
+		for (size_t i = 0; i < ARRAY_SIZE(try_mods) && !bo; i++) {
+			uint64_t modifiers[] = { try_mods[i] };
+			bo = gbm_bo_create_with_modifiers2(args->gbm, args->width, args->height,
+							   gbm_format, modifiers, 1, usage);
+		}
+		if (!bo) {
+			ALOGV("gbm_bo_create_with_modifiers2(Y/4/LINEAR) failed; "
+			      "falling back to gbm_bo_create");
+			bo = gbm_bo_create(args->gbm, args->width, args->height, gbm_format,
+					   usage);
 		}
 	} else {
 		bo = gbm_bo_create(args->gbm, args->width, args->height, gbm_format, usage);
