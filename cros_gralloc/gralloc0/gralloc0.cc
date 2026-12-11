@@ -71,10 +71,19 @@ enum {
 };
 // clang-format on
 
+#ifndef HAL_PIXEL_FORMAT_NV12_Y_TILED_INTEL
+#define HAL_PIXEL_FORMAT_NV12_Y_TILED_INTEL 0x100
+#endif
+#ifndef HAL_PIXEL_FORMAT_NV12_LINEAR_INTEL
+#define HAL_PIXEL_FORMAT_NV12_LINEAR_INTEL 0x101
+#endif
+
 static int gralloc0_droid_yuv_format(int droid_format)
 {
 	return (droid_format == HAL_PIXEL_FORMAT_YCbCr_420_888 ||
-		droid_format == HAL_PIXEL_FORMAT_YV12);
+		droid_format == HAL_PIXEL_FORMAT_YV12 ||
+		droid_format == HAL_PIXEL_FORMAT_NV12_Y_TILED_INTEL ||
+		droid_format == HAL_PIXEL_FORMAT_NV12_LINEAR_INTEL);
 }
 
 static int gralloc0_alloc(alloc_device_t *dev, int w, int h, int format, int usage,

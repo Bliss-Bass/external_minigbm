@@ -21,6 +21,18 @@
 /* Define to match AIDL PixelFormat::R_8. */
 #define HAL_PIXEL_FORMAT_R8 0x38
 
+/*
+ * Intel MediaSDK / Codec2 private HAL formats (not in AOSP graphics.h).
+ * c2.intel.* requests these for zero-copy decode; without a mapping,
+ * minigbm reports drv_format 0000 and rejects allocation (YouTube/Firefox black video).
+ */
+#ifndef HAL_PIXEL_FORMAT_NV12_Y_TILED_INTEL
+#define HAL_PIXEL_FORMAT_NV12_Y_TILED_INTEL 0x100
+#endif
+#ifndef HAL_PIXEL_FORMAT_NV12_LINEAR_INTEL
+#define HAL_PIXEL_FORMAT_NV12_LINEAR_INTEL 0x101
+#endif
+
 uint32_t cros_gralloc_convert_format(int format)
 {
 	/*
@@ -62,6 +74,14 @@ uint32_t cros_gralloc_convert_format(int format)
 		return DRM_FORMAT_FLEX_IMPLEMENTATION_DEFINED;
 	case HAL_PIXEL_FORMAT_YCbCr_420_888:
 		return DRM_FORMAT_FLEX_YCbCr_420_888;
+	/*
+	 * Map Intel private NV12 HAL formats to DRM NV12. gbm_mesa then allocates
+	 * LINEAR for HW_VIDEO_* usage (see gbm_mesa_bo_create2), which is enough
+	 * for TextureView/SurfaceTexture consumers in browsers.
+	 */
+	case HAL_PIXEL_FORMAT_NV12_Y_TILED_INTEL:
+	case HAL_PIXEL_FORMAT_NV12_LINEAR_INTEL:
+		return DRM_FORMAT_NV12;
 	case HAL_PIXEL_FORMAT_Y8:
 		return DRM_FORMAT_R8;
 	case HAL_PIXEL_FORMAT_Y16:
