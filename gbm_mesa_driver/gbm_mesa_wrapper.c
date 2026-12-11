@@ -107,20 +107,25 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 			bo = gbm_bo_create(args->gbm, args->width, args->height, gbm_format,
 					   usage | GBM_BO_USE_LINEAR);
 		}
-	} else if (args->force_y_tiled) {
-		/* Prefer classic Y_TILED (MediaSDK legacy); then Tile4 (Xe); else linear. */
-		uint64_t try_mods[] = {
-			I915_FORMAT_MOD_Y_TILED,
-			I915_FORMAT_MOD_4_TILED,
-			DRM_FORMAT_MOD_LINEAR,
-		};
-		for (size_t i = 0; i < ARRAY_SIZE(try_mods) && !bo; i++) {
+	} else if (args->force_y_tiled || args->force_4_tiled) {
+		/* Order depends on debug.minigbm.hwcodec_modifier (y_tiled vs 4_tiled). */
+		uint64_t try_mods[3];
+		size_t n = 0;
+		if (args->force_4_tiled) {
+			try_mods[n++] = I915_FORMAT_MOD_4_TILED;
+			try_mods[n++] = I915_FORMAT_MOD_Y_TILED;
+		} else {
+			try_mods[n++] = I915_FORMAT_MOD_Y_TILED;
+			try_mods[n++] = I915_FORMAT_MOD_4_TILED;
+		}
+		try_mods[n++] = DRM_FORMAT_MOD_LINEAR;
+		for (size_t i = 0; i < n && !bo; i++) {
 			uint64_t modifiers[] = { try_mods[i] };
 			bo = gbm_bo_create_with_modifiers2(args->gbm, args->width, args->height,
 							   gbm_format, modifiers, 1, usage);
 		}
 		if (!bo) {
-			ALOGV("gbm_bo_create_with_modifiers2(Y/4/LINEAR) failed; "
+			ALOGV("gbm_bo_create_with_modifiers2(tiled/LINEAR) failed; "
 			      "falling back to gbm_bo_create");
 			bo = gbm_bo_create(args->gbm, args->width, args->height, gbm_format,
 					   usage);

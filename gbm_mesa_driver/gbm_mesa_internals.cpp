@@ -364,6 +364,7 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 		.force_linear = sw_mask,
 		.needs_map_stride = sw_mask,
 		.force_y_tiled = false,
+		.force_4_tiled = false,
 	};
 
 	/* Alignment for RPI4 CSI camera. Since we do not care about other cameras, keep this
@@ -376,18 +377,36 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 		size_align = 4096;
 	}
 
-	/* hwcodecs: c2.ffmpeg VA-API wants LINEAR (esp. RGB on ARL); Intel MediaSDK
-	 * C2 allocates HAL NV12/P010 as Y_TILED and imports with that modifier. */
+	/*
+	 * hwcodec tiling — runtime switch for codec matrix testing:
+	 *   setprop debug.minigbm.hwcodec_modifier linear|y_tiled|4_tiled|auto
+	 * Default linear: Firefox/Mesa TextureView samples LINEAR NV12; Y_TILED
+	 * often scrambles while playing (poster/paused stay fine). Pair with
+	 * debug.mediasdk.drm_modifier=from_gralloc so VA matches the BO.
+	 */
 	if (unmask64(&use_flags, BO_USE_HW_VIDEO_DECODER | BO_USE_HW_VIDEO_ENCODER)) {
+		char mod_prop[PROPERTY_VALUE_MAX] = "linear";
+		property_get("debug.minigbm.hwcodec_modifier", mod_prop, "linear");
 		scanout_strong = false;
-		if (format == DRM_FORMAT_NV12 || format == DRM_FORMAT_P010) {
-			alloc_args.force_linear = false;
+		alloc_args.force_linear = false;
+		alloc_args.force_y_tiled = false;
+		alloc_args.force_4_tiled = false;
+		if (!strcmp(mod_prop, "y_tiled") || !strcmp(mod_prop, "y-tiled")) {
 			alloc_args.force_y_tiled = true;
+		} else if (!strcmp(mod_prop, "4_tiled") || !strcmp(mod_prop, "4-tiled") ||
+			   !strcmp(mod_prop, "tile4")) {
+			alloc_args.force_4_tiled = true;
+		} else if (!strcmp(mod_prop, "auto")) {
+			/* Driver-preferred via plain gbm_bo_create (no force). */
 		} else {
+			/* linear (default) and unknown → LINEAR */
 			alloc_args.force_linear = true;
 		}
 		alloc_args.use_scanout = true;
 		alloc_args.width = ALIGN(alloc_args.width, 32);
+		drv_logi("hwcodec modifier prop=%s linear=%d y=%d 4=%d", mod_prop,
+			 alloc_args.force_linear, alloc_args.force_y_tiled,
+			 alloc_args.force_4_tiled);
 	}
 
 	if (alloc_args.drm_format == 0) {

@@ -33,8 +33,9 @@ struct alloc_args {
 	uint32_t out_stride;
 	uint64_t out_modifier;
 	uint32_t out_map_stride;
-	/* Appended: Intel MediaSDK C2 (HAL 0x100/P010) imports NV12 as I915 Y_TILED. */
+	/* Appended: Intel MediaSDK / matrix testing (debug.minigbm.hwcodec_modifier). */
 	bool force_y_tiled;
+	bool force_4_tiled;
 };
 
 struct gbm_ops {
