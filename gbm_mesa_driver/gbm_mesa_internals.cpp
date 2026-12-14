@@ -30,6 +30,7 @@ extern "C" {
 #include <assert.h>
 #include <cutils/properties.h>
 #include <dlfcn.h>
+#include <drm_fourcc.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <functional>
@@ -325,6 +326,44 @@ static bool is_format_supported(uint32_t format)
 	       std::end(supported_formats);
 }
 
+/*
+ * Mesa GBM cannot create real NV12 Y_TILED BOs on i915, so we R8-spoof a linear
+ * dma-buf. On Gen < 12, iHD still writes Y-tiled decode into that memory
+ * (see vendor OVERRIDES.md). Publish Y_TILED plane layout + modifier so VA
+ * DRM_PRIME import and the compositor agree with iHD — otherwise LINEAR meta
+ * + tiled pixels = classic horizontal scramble.
+ *
+ * Alignments match minigbm i915 I915_TILING_Y (stride 128, height 32).
+ */
+static int gbm_mesa_bo_layout_nv12_y_tiled(struct bo *bo, uint32_t width, uint32_t height,
+					   uint32_t format)
+{
+	if (format != DRM_FORMAT_NV12 && format != DRM_FORMAT_P010)
+		return -EINVAL;
+
+	size_t num_planes = drv_num_planes_from_format(format);
+	if (num_planes < 2)
+		return -EINVAL;
+
+	uint32_t offset = 0;
+	const uint32_t pagesize = static_cast<uint32_t>(getpagesize());
+
+	bo->meta.num_planes = num_planes;
+	for (size_t plane = 0; plane < num_planes; plane++) {
+		uint32_t stride = drv_stride_from_format(format, width, plane);
+		uint32_t plane_height = drv_height_from_format(format, height, plane);
+		stride = ALIGN(stride, 128);
+		plane_height = ALIGN(plane_height, 32);
+		bo->meta.strides[plane] = stride;
+		bo->meta.sizes[plane] = stride * plane_height;
+		bo->meta.offsets[plane] = offset;
+		offset += bo->meta.sizes[plane];
+	}
+	bo->meta.total_size = ALIGN(offset, pagesize);
+	bo->meta.format_modifier = I915_FORMAT_MOD_Y_TILED;
+	return 0;
+}
+
 int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
 			uint64_t use_flags, bool test_only)
 {
@@ -386,28 +425,34 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 	 * Apply for VIDEO_* usage OR NV12/P010 (Intel C2 often allocates with
 	 * HW_TEXTURE|COMPOSER only; HW_CODEC_WRITE→VIDEO_ENCODER can be lost
 	 * before we get here). Pair with debug.mediasdk.drm_modifier=from_gralloc.
+	 *
+	 * Default y_tiled: Gen9 iHD writes tiled NV12; LINEAR meta scrambles.
 	 */
+	bool explicit_linear_meta = false;
+	bool logical_y_tiled_meta = false;
 	{
 		bool video_usage =
 			unmask64(&use_flags, BO_USE_HW_VIDEO_DECODER | BO_USE_HW_VIDEO_ENCODER);
 		bool yuv_codec_fmt = (format == DRM_FORMAT_NV12 || format == DRM_FORMAT_P010);
 		if (video_usage || yuv_codec_fmt) {
-			char mod_prop[PROPERTY_VALUE_MAX] = "linear";
-			property_get("debug.minigbm.hwcodec_modifier", mod_prop, "linear");
+			char mod_prop[PROPERTY_VALUE_MAX] = "y_tiled";
+			property_get("debug.minigbm.hwcodec_modifier", mod_prop, "y_tiled");
 			scanout_strong = false;
 			alloc_args.force_linear = false;
 			alloc_args.force_y_tiled = false;
 			alloc_args.force_4_tiled = false;
-			if (!strcmp(mod_prop, "y_tiled") || !strcmp(mod_prop, "y-tiled")) {
-				alloc_args.force_y_tiled = true;
+			if (!strcmp(mod_prop, "linear")) {
+				alloc_args.force_linear = true;
+				explicit_linear_meta = true;
 			} else if (!strcmp(mod_prop, "4_tiled") || !strcmp(mod_prop, "4-tiled") ||
 				   !strcmp(mod_prop, "tile4")) {
 				alloc_args.force_4_tiled = true;
 			} else if (!strcmp(mod_prop, "auto")) {
-				/* Driver-preferred via plain gbm_bo_create (no force). */
+				/* Prefer Y_TILED semantics for NV12 (Gen9 iHD). */
+				alloc_args.force_y_tiled = true;
 			} else {
-				/* linear (default) and unknown → LINEAR */
-				alloc_args.force_linear = true;
+				/* y_tiled (default) and unknown → try Y then logical Y meta */
+				alloc_args.force_y_tiled = true;
 			}
 			/*
 			 * Never request SCANOUT for YUV codec buffers — Mesa GBM on
@@ -430,7 +475,8 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 		/*
 		 * Tiled prop: probe real NV12 GBM once so PROPCHECK sees an explicit
 		 * reject. On failure (typical on this Mesa/i915), fall through to the
-		 * R8 LINEAR spoof that Intel C2 actually needs for decode.
+		 * R8 spoof — with Y_TILED plane layout + modifier unless linear was
+		 * requested (Gen9 iHD writes tiled into the linear backing).
 		 */
 		if ((format == DRM_FORMAT_NV12 || format == DRM_FORMAT_P010) &&
 		    (alloc_args.force_y_tiled || alloc_args.force_4_tiled) && !test_only) {
@@ -442,16 +488,32 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 				bo_layout_ready = false;
 				goto gbm_alloc_done;
 			}
-			drv_loge("tiled NV12/P010 GBM alloc failed (%d); R8 LINEAR spoof "
-				 "(tiling unavailable on this GBM)",
+			drv_loge("tiled NV12/P010 GBM alloc failed (%d); R8 spoof with "
+				 "Y_TILED metadata (iHD Gen<12 tiled write)",
 				 err);
 			alloc_args.force_y_tiled = false;
 			alloc_args.force_4_tiled = false;
 			alloc_args.force_linear = true;
+			logical_y_tiled_meta = !explicit_linear_meta;
 		}
 
-		/* Always use linear for spoofed format allocations (incl. NV12). */
-		drv_bo_from_format(bo, alloc_args.width, 1, alloc_args.height, format);
+		if (logical_y_tiled_meta ||
+		    (!explicit_linear_meta &&
+		     (format == DRM_FORMAT_NV12 || format == DRM_FORMAT_P010) &&
+		     !alloc_args.force_linear)) {
+			/* y_tiled/auto path that skipped the probe (test_only) or above */
+			logical_y_tiled_meta = true;
+			if (gbm_mesa_bo_layout_nv12_y_tiled(bo, alloc_args.width, alloc_args.height,
+							    format)) {
+				drv_loge("Y_TILED NV12 layout failed; falling back to linear");
+				logical_y_tiled_meta = false;
+				drv_bo_from_format(bo, alloc_args.width, 1, alloc_args.height,
+						   format);
+			}
+		} else {
+			/* Explicit linear (or non-YUV spoof): true LINEAR plane layout. */
+			drv_bo_from_format(bo, alloc_args.width, 1, alloc_args.height, format);
+		}
 		bo_layout_ready = true;
 		bo->meta.total_size = ALIGN(bo->meta.total_size, size_align);
 		alloc_args.drm_format = DRM_FORMAT_R8;
@@ -500,10 +562,19 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 	}
 
 gbm_alloc_done:
-	drv_logi("bo_create2 done fmt=0x%x mod=0x%llx stride=%u linear=%d y=%d 4=%d", format,
-		 (unsigned long long)alloc_args.out_modifier, alloc_args.out_stride,
+	/*
+	 * R8 spoof backing is always a LINEAR GBM BO; for Gen9 Intel C2 we still
+	 * publish Y_TILED so iHD write + compositor read share one layout.
+	 */
+	if (logical_y_tiled_meta) {
+		alloc_args.out_modifier = I915_FORMAT_MOD_Y_TILED;
+		bo->meta.format_modifier = I915_FORMAT_MOD_Y_TILED;
+	}
+
+	drv_logi("bo_create2 done fmt=0x%x mod=0x%llx stride=%u linear=%d y=%d 4=%d y_meta=%d",
+		 format, (unsigned long long)alloc_args.out_modifier, alloc_args.out_stride,
 		 alloc_args.force_linear ? 1 : 0, alloc_args.force_y_tiled ? 1 : 0,
-		 alloc_args.force_4_tiled ? 1 : 0);
+		 alloc_args.force_4_tiled ? 1 : 0, logical_y_tiled_meta ? 1 : 0);
 
 	if (!bo_layout_ready)
 		drv_bo_from_format(bo, alloc_args.out_stride, 1, alloc_args.height, format);
