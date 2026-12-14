@@ -37,7 +37,6 @@ cc_defaults {
         "libgralloctypes",
         "libhidlbase",
         "liblog",
-        "libminigbm_gralloc4_utils",
     ],
     static_libs: [
         "libaidlcommonsupport",
@@ -52,7 +51,10 @@ cc_binary {
     name: "android.hardware.graphics.allocator-service.minigbm",
     defaults: ["minigbm_aidl_allocator_defaults"],
     init_rc: ["allocator.rc"],
-    shared_libs: ["libminigbm_gralloc"],
+    shared_libs: [
+        "libminigbm_gralloc",
+        "libminigbm_gralloc4_utils",
+    ],
 }
 
 // AIDL twin of @4.0-service.minigbm_gbm_mesa — required by Celadon Intel Codec2,
@@ -61,7 +63,11 @@ cc_binary {
     name: "android.hardware.graphics.allocator-service.minigbm_gbm_mesa",
     defaults: ["minigbm_aidl_allocator_defaults"],
     init_rc: ["allocator_gbm_mesa.rc"],
-    shared_libs: ["libminigbm_gralloc_gbm_mesa"],
+    shared_libs: [
+        "libminigbm_gralloc_gbm_mesa",
+        // gbm_mesa-only utils — must not pull libminigbm_gralloc (symbol clash).
+        "libminigbm_gralloc4_utils_gbm_mesa",
+    ],
     cflags: [
         "-DDRV_EXTERNAL",
         // Intel Codec2 loads mapper.<suffix>.so via getIMapperLibrarySuffix().

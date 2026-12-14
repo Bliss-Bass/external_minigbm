@@ -50,6 +50,13 @@ static const struct {
 	DRM_TO_GBM_FORMAT(FORMAT_ABGR2101010),
 	DRM_TO_GBM_FORMAT(FORMAT_XBGR16161616F),
 	DRM_TO_GBM_FORMAT(FORMAT_ABGR16161616F),
+	/*
+	 * Note: do NOT list NV12/P010 here on Bass/i915 — Mesa GBM rejects
+	 * gbm_bo_create*_with_modifiers for NV12, which broke all Intel C2
+	 * output allocs. Linear YUV stays on the R8 1D spoof path in
+	 * gbm_mesa_bo_create2; tiled props attempt a one-shot NV12 create
+	 * before that spoof (see gbm_mesa_internals.cpp).
+	 */
 };
 
 static uint32_t get_gbm_mesa_format(uint32_t drm_format)
@@ -83,6 +90,15 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 	struct gbm_bo *bo = NULL;
 
 	uint32_t gbm_format = get_gbm_mesa_format(args->drm_format);
+	/* Tiled-prop probes pass DRM NV12/P010 even when not in the RGB table. */
+	if (!gbm_format && (args->force_y_tiled || args->force_4_tiled) &&
+	    (args->drm_format == DRM_FORMAT_NV12
+#ifdef DRM_FORMAT_P010
+	     || args->drm_format == DRM_FORMAT_P010
+#endif
+	     )) {
+		gbm_format = args->drm_format;
+	}
 	int usage = 0;
 
 	if (args->use_scanout)
@@ -108,8 +124,12 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 					   usage | GBM_BO_USE_LINEAR);
 		}
 	} else if (args->force_y_tiled || args->force_4_tiled) {
-		/* Order depends on debug.minigbm.hwcodec_modifier (y_tiled vs 4_tiled). */
-		uint64_t try_mods[3];
+		/*
+		 * Order depends on debug.minigbm.hwcodec_modifier (y_tiled vs 4_tiled).
+		 * Do NOT silently fall back to LINEAR here — that made the prop look like
+		 * a no-op (mapper still reported mod=0). Fail closed so callers/logs see it.
+		 */
+		uint64_t try_mods[2];
 		size_t n = 0;
 		if (args->force_4_tiled) {
 			try_mods[n++] = I915_FORMAT_MOD_4_TILED;
@@ -118,17 +138,51 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 			try_mods[n++] = I915_FORMAT_MOD_Y_TILED;
 			try_mods[n++] = I915_FORMAT_MOD_4_TILED;
 		}
-		try_mods[n++] = DRM_FORMAT_MOD_LINEAR;
+		/*
+		 * Try with current usage first, then RENDER, then SCANOUT.
+		 * i915 Mesa often rejects Y_TILED NV12 with RENDER-only.
+		 */
+		const uint32_t usage_tries[] = {
+			usage,
+			usage | GBM_BO_USE_RENDERING,
+			usage | GBM_BO_USE_SCANOUT,
+			usage | GBM_BO_USE_RENDERING | GBM_BO_USE_SCANOUT,
+		};
+		for (size_t u = 0; u < ARRAY_SIZE(usage_tries) && !bo; u++) {
+		uint32_t try_usage = usage_tries[u];
 		for (size_t i = 0; i < n && !bo; i++) {
 			uint64_t modifiers[] = { try_mods[i] };
 			bo = gbm_bo_create_with_modifiers2(args->gbm, args->width, args->height,
-							   gbm_format, modifiers, 1, usage);
+							   gbm_format, modifiers, 1, try_usage);
+			if (!bo) {
+				ALOGE("gbm_mesa: modifier 0x%llx create failed (%dx%d fmt=%u "
+				      "usage=0x%x); trying next",
+				      (unsigned long long)try_mods[i], args->width, args->height,
+				      gbm_format, try_usage);
+				continue;
+			}
+			/* Some GBM stacks return a BO whose actual modifier is LINEAR
+			 * even when Y/Tile4 was requested — reject and try next. */
+			{
+				uint64_t got = gbm_bo_get_modifier(bo);
+				if (got != try_mods[i] &&
+				    !(try_mods[i] == DRM_FORMAT_MOD_LINEAR &&
+				      (got == DRM_FORMAT_MOD_LINEAR ||
+				       got == DRM_FORMAT_MOD_INVALID))) {
+					ALOGE("gbm_mesa: wanted mod 0x%llx got 0x%llx; "
+					      "destroying and trying next",
+					      (unsigned long long)try_mods[i],
+					      (unsigned long long)got);
+					gbm_bo_destroy(bo);
+					bo = NULL;
+				}
+			}
 		}
+		} /* usage_tries */
 		if (!bo) {
-			ALOGV("gbm_bo_create_with_modifiers2(tiled/LINEAR) failed; "
-			      "falling back to gbm_bo_create");
-			bo = gbm_bo_create(args->gbm, args->width, args->height, gbm_format,
-					   usage);
+			ALOGE("gbm_mesa: requested tiled modifiers failed; not falling back "
+			      "to LINEAR (set debug.minigbm.hwcodec_modifier=linear|auto)");
+			return -EINVAL;
 		}
 	} else {
 		bo = gbm_bo_create(args->gbm, args->width, args->height, gbm_format, usage);

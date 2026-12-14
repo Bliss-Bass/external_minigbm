@@ -40,8 +40,8 @@ filegroup {
     ],
 }
 
-cc_library {
-    name: "libminigbm_gralloc4_utils",
+cc_defaults {
+    name: "libminigbm_gralloc4_utils_defaults",
     defaults: ["minigbm_cros_gralloc_defaults"],
     vendor: true,
     srcs: [
@@ -51,8 +51,25 @@ cc_library {
         "android.hardware.graphics.mapper@4.0",
         "libgralloctypes",
         "libhidlbase",
-        "libminigbm_gralloc",
     ],
+}
+
+cc_library {
+    name: "libminigbm_gralloc4_utils",
+    defaults: ["libminigbm_gralloc4_utils_defaults"],
+    shared_libs: ["libminigbm_gralloc"],
+}
+
+/*
+ * Must NOT link libminigbm_gralloc (i915/multi-backend). That DSO exports the
+ * same cros_gralloc_driver::get_instance / drv_bo_create symbols; BIND_NOW
+ * interposition makes the gbm_mesa AIDL allocator silently use i915 and never
+ * call gbm_mesa_bo_create2 (debug.minigbm.hwcodec_modifier is a no-op).
+ */
+cc_library {
+    name: "libminigbm_gralloc4_utils_gbm_mesa",
+    defaults: ["libminigbm_gralloc4_utils_defaults"],
+    shared_libs: ["libminigbm_gralloc_gbm_mesa"],
 }
 
 cc_defaults {

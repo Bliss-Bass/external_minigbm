@@ -330,6 +330,9 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 {
 	uint64_t use_flags_copy = use_flags;
 
+	drv_logi("bo_create2 enter %ux%u fmt=0x%x use=0x%llx test=%d", width, height, format,
+		 (unsigned long long)use_flags, test_only ? 1 : 0);
+
 	/* Check if format is supported */
 	if (!is_format_supported(format)) {
 		char format_str[5] = { 0 };
@@ -380,37 +383,74 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 	/*
 	 * hwcodec tiling — runtime switch for codec matrix testing:
 	 *   setprop debug.minigbm.hwcodec_modifier linear|y_tiled|4_tiled|auto
-	 * Default linear: Firefox/Mesa TextureView samples LINEAR NV12; Y_TILED
-	 * often scrambles while playing (poster/paused stay fine). Pair with
-	 * debug.mediasdk.drm_modifier=from_gralloc so VA matches the BO.
+	 * Apply for VIDEO_* usage OR NV12/P010 (Intel C2 often allocates with
+	 * HW_TEXTURE|COMPOSER only; HW_CODEC_WRITE→VIDEO_ENCODER can be lost
+	 * before we get here). Pair with debug.mediasdk.drm_modifier=from_gralloc.
 	 */
-	if (unmask64(&use_flags, BO_USE_HW_VIDEO_DECODER | BO_USE_HW_VIDEO_ENCODER)) {
-		char mod_prop[PROPERTY_VALUE_MAX] = "linear";
-		property_get("debug.minigbm.hwcodec_modifier", mod_prop, "linear");
-		scanout_strong = false;
-		alloc_args.force_linear = false;
-		alloc_args.force_y_tiled = false;
-		alloc_args.force_4_tiled = false;
-		if (!strcmp(mod_prop, "y_tiled") || !strcmp(mod_prop, "y-tiled")) {
-			alloc_args.force_y_tiled = true;
-		} else if (!strcmp(mod_prop, "4_tiled") || !strcmp(mod_prop, "4-tiled") ||
-			   !strcmp(mod_prop, "tile4")) {
-			alloc_args.force_4_tiled = true;
-		} else if (!strcmp(mod_prop, "auto")) {
-			/* Driver-preferred via plain gbm_bo_create (no force). */
-		} else {
-			/* linear (default) and unknown → LINEAR */
-			alloc_args.force_linear = true;
+	{
+		bool video_usage =
+			unmask64(&use_flags, BO_USE_HW_VIDEO_DECODER | BO_USE_HW_VIDEO_ENCODER);
+		bool yuv_codec_fmt = (format == DRM_FORMAT_NV12 || format == DRM_FORMAT_P010);
+		if (video_usage || yuv_codec_fmt) {
+			char mod_prop[PROPERTY_VALUE_MAX] = "linear";
+			property_get("debug.minigbm.hwcodec_modifier", mod_prop, "linear");
+			scanout_strong = false;
+			alloc_args.force_linear = false;
+			alloc_args.force_y_tiled = false;
+			alloc_args.force_4_tiled = false;
+			if (!strcmp(mod_prop, "y_tiled") || !strcmp(mod_prop, "y-tiled")) {
+				alloc_args.force_y_tiled = true;
+			} else if (!strcmp(mod_prop, "4_tiled") || !strcmp(mod_prop, "4-tiled") ||
+				   !strcmp(mod_prop, "tile4")) {
+				alloc_args.force_4_tiled = true;
+			} else if (!strcmp(mod_prop, "auto")) {
+				/* Driver-preferred via plain gbm_bo_create (no force). */
+			} else {
+				/* linear (default) and unknown → LINEAR */
+				alloc_args.force_linear = true;
+			}
+			/*
+			 * Never request SCANOUT for YUV codec buffers — Mesa GBM on
+			 * i915 rejects NV12+SCANOUT (and tiled+SCANOUT). CPU/GPU
+			 * consumers use the dma-buf without KMS scanout.
+			 */
+			alloc_args.use_scanout = false;
+			alloc_args.width = ALIGN(alloc_args.width, 32);
+			/* drv_logi (not ALOGI): survives minigbm tag filtering / dual-.so load */
+			drv_logi("hwcodec modifier prop=%s fmt=0x%x video=%d yuv=%d "
+				 "linear=%d y=%d 4=%d scanout=%d use=0x%llx",
+				 mod_prop, format, video_usage ? 1 : 0, yuv_codec_fmt ? 1 : 0,
+				 alloc_args.force_linear ? 1 : 0, alloc_args.force_y_tiled ? 1 : 0,
+				 alloc_args.force_4_tiled ? 1 : 0, alloc_args.use_scanout ? 1 : 0,
+				 (unsigned long long)use_flags_copy);
 		}
-		alloc_args.use_scanout = true;
-		alloc_args.width = ALIGN(alloc_args.width, 32);
-		drv_logi("hwcodec modifier prop=%s linear=%d y=%d 4=%d", mod_prop,
-			 alloc_args.force_linear, alloc_args.force_y_tiled,
-			 alloc_args.force_4_tiled);
 	}
 
 	if (alloc_args.drm_format == 0) {
-		/* Always use linear for spoofed format allocations. */
+		/*
+		 * Tiled prop: probe real NV12 GBM once so PROPCHECK sees an explicit
+		 * reject. On failure (typical on this Mesa/i915), fall through to the
+		 * R8 LINEAR spoof that Intel C2 actually needs for decode.
+		 */
+		if ((format == DRM_FORMAT_NV12 || format == DRM_FORMAT_P010) &&
+		    (alloc_args.force_y_tiled || alloc_args.force_4_tiled) && !test_only) {
+			struct alloc_args tiled_try = alloc_args;
+			tiled_try.drm_format = format;
+			err = wr->alloc(&tiled_try);
+			if (!err) {
+				alloc_args = tiled_try;
+				bo_layout_ready = false;
+				goto gbm_alloc_done;
+			}
+			drv_loge("tiled NV12/P010 GBM alloc failed (%d); R8 LINEAR spoof "
+				 "(tiling unavailable on this GBM)",
+				 err);
+			alloc_args.force_y_tiled = false;
+			alloc_args.force_4_tiled = false;
+			alloc_args.force_linear = true;
+		}
+
+		/* Always use linear for spoofed format allocations (incl. NV12). */
 		drv_bo_from_format(bo, alloc_args.width, 1, alloc_args.height, format);
 		bo_layout_ready = true;
 		bo->meta.total_size = ALIGN(bo->meta.total_size, size_align);
@@ -458,6 +498,12 @@ int gbm_mesa_bo_create2(struct bo *bo, uint32_t width, uint32_t height, uint32_t
 		drv_loge("Failed to allocate buffer");
 		return err;
 	}
+
+gbm_alloc_done:
+	drv_logi("bo_create2 done fmt=0x%x mod=0x%llx stride=%u linear=%d y=%d 4=%d", format,
+		 (unsigned long long)alloc_args.out_modifier, alloc_args.out_stride,
+		 alloc_args.force_linear ? 1 : 0, alloc_args.force_y_tiled ? 1 : 0,
+		 alloc_args.force_4_tiled ? 1 : 0);
 
 	if (!bo_layout_ready)
 		drv_bo_from_format(bo, alloc_args.out_stride, 1, alloc_args.height, format);
